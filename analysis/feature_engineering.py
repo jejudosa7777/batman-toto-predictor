@@ -1,0 +1,306 @@
+"""
+경기 예측을 위한 피처 엔지니어링
+- 최근 N경기 폼
+- 홈/원정 성적
+- 득실 통계
+- 헤드투헤드
+- ELO 레이팅
+- 휴식일
+- 공격/수비 강도 지수
+- 시즌 누적 순위
+"""
+import pandas as pd
+import numpy as np
+from datetime import datetime
+
+
+class EloRating:
+    """경기 결과 기반 ELO 레이팅 시스템"""
+
+    def __init__(self, k: float = 32.0, home_advantage: float = 100.0):
+        self.k = k
+        self.home_advantage = home_advantage
+        self.ratings: dict[str, float] = {}
+
+    def get(self, team: str) -> float:
+        return self.ratings.get(team, 1500.0)
+
+    def expected(self, rating_a: float, rating_b: float) -> float:
+        return 1 / (1 + 10 ** ((rating_b - rating_a) / 400))
+
+    def update(self, home_team: str, away_team: str, result: str):
+        r_home = self.get(home_team) + self.home_advantage
+        r_away = self.get(away_team)
+
+        exp_home = self.expected(r_home, r_away)
+        exp_away = 1 - exp_home
+
+        actual_home = {"HOME": 1.0, "DRAW": 0.5, "AWAY": 0.0}[result]
+        actual_away = 1.0 - actual_home
+
+        self.ratings[home_team] = self.get(home_team) + self.k * (actual_home - exp_home)
+        self.ratings[away_team] = self.get(away_team) + self.k * (actual_away - exp_away)
+
+    def build_history(self, matches: pd.DataFrame) -> pd.DataFrame:
+        """경기 순서대로 ELO를 계산해 각 경기 시점 ELO를 기록"""
+        records = []
+        for _, row in matches.sort_values("date").iterrows():
+            home, away = row["home_team"], row["away_team"]
+            records.append({
+                "match_id": row.get("match_id"),
+                "date": row["date"],
+                "home_team": home,
+                "away_team": away,
+                "home_elo_before": self.get(home),
+                "away_elo_before": self.get(away),
+            })
+            self.update(home, away, row["result"])
+        return pd.DataFrame(records)
+
+
+class FeatureEngineer:
+    def __init__(self, n_form: int = 5):
+        self.n_form = n_form
+        self._elo_history: pd.DataFrame | None = None
+        self._league_avg_gf: float = 1.5
+
+    def _team_all_games(self, matches: pd.DataFrame, team: str, as_of_date: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """팀의 홈/원정 경기 DataFrame 반환 (날짜 기준 필터)"""
+        df = matches[matches["date"] < as_of_date].copy()
+        home = df[df["home_team"] == team].copy()
+        away = df[df["away_team"] == team].copy()
+
+        home["goals_for"] = home["home_score"]
+        home["goals_against"] = home["away_score"]
+        home["points"] = home["result"].map({"HOME": 3, "DRAW": 1, "AWAY": 0})
+
+        away["goals_for"] = away["away_score"]
+        away["goals_against"] = away["home_score"]
+        away["points"] = away["result"].map({"AWAY": 3, "DRAW": 1, "HOME": 0})
+        return home, away
+
+    def compute_team_stats(self, matches: pd.DataFrame, team: str, as_of_date: str, prefix: str = "home") -> dict:
+        """최근 N경기 폼 통계"""
+        home, away = self._team_all_games(matches, team, as_of_date)
+        all_games = pd.concat([home, away]).sort_values("date").tail(self.n_form)
+
+        if len(all_games) == 0:
+            return self._empty_stats(prefix)
+
+        return {
+            f"{prefix}_form_pts": all_games["points"].mean(),
+            f"{prefix}_form_gf": all_games["goals_for"].mean(),
+            f"{prefix}_form_ga": all_games["goals_against"].mean(),
+            f"{prefix}_form_gd": (all_games["goals_for"] - all_games["goals_against"]).mean(),
+            f"{prefix}_win_rate": (all_games["points"] == 3).mean(),
+            f"{prefix}_draw_rate": (all_games["points"] == 1).mean(),
+            f"{prefix}_loss_rate": (all_games["points"] == 0).mean(),
+            f"{prefix}_home_form": self._venue_form(home, n=self.n_form),
+            f"{prefix}_away_form": self._venue_form(away, n=self.n_form),
+        }
+
+    def compute_rest_days(self, matches: pd.DataFrame, team: str, match_date: str, prefix: str = "home") -> dict:
+        """마지막 경기 이후 휴식일 수"""
+        df = matches[matches["date"] < match_date]
+        team_games = df[(df["home_team"] == team) | (df["away_team"] == team)]
+        if team_games.empty:
+            return {f"{prefix}_rest_days": 7}  # 기본값
+
+        last_date = pd.to_datetime(team_games["date"].max())
+        current_date = pd.to_datetime(match_date)
+        rest = (current_date - last_date).days
+        return {f"{prefix}_rest_days": min(rest, 21)}  # 21일 이상은 동일 취급
+
+    def compute_attack_defense_strength(self, matches: pd.DataFrame, team: str, as_of_date: str, prefix: str = "home") -> dict:
+        """리그 평균 대비 공격/수비 강도"""
+        df = matches[matches["date"] < as_of_date]
+        if df.empty:
+            return {f"{prefix}_attack_str": 1.0, f"{prefix}_defense_str": 1.0}
+
+        league_avg_gf = df["home_score"].mean() if df["home_score"].notna().any() else 1.5
+
+        home, away = self._team_all_games(matches, team, as_of_date)
+        all_games = pd.concat([home, away]).sort_values("date").tail(self.n_form * 2)
+
+        if len(all_games) == 0 or league_avg_gf == 0:
+            return {f"{prefix}_attack_str": 1.0, f"{prefix}_defense_str": 1.0}
+
+        avg_gf = all_games["goals_for"].mean()
+        avg_ga = all_games["goals_against"].mean()
+
+        return {
+            f"{prefix}_attack_str": round(avg_gf / league_avg_gf, 4),
+            f"{prefix}_defense_str": round(avg_ga / league_avg_gf, 4),
+        }
+
+    def compute_season_position(self, matches: pd.DataFrame, team: str, as_of_date: str, prefix: str = "home") -> dict:
+        """해당 시점의 리그 순위 및 포인트"""
+        df = matches[matches["date"] < as_of_date].copy()
+        if df.empty:
+            return {f"{prefix}_season_pts": 0, f"{prefix}_season_pos": 10}
+
+        teams = set(df["home_team"]) | set(df["away_team"])
+        pts_map = {t: 0 for t in teams}
+        gd_map = {t: 0 for t in teams}
+        played_map = {t: 0 for t in teams}
+
+        for _, row in df.iterrows():
+            h, a = row["home_team"], row["away_team"]
+            gd = row["home_score"] - row["away_score"]
+            played_map[h] += 1
+            played_map[a] += 1
+            gd_map[h] += gd
+            gd_map[a] -= gd
+            if row["result"] == "HOME":
+                pts_map[h] += 3
+            elif row["result"] == "AWAY":
+                pts_map[a] += 3
+            else:
+                pts_map[h] += 1
+                pts_map[a] += 1
+
+        sorted_teams = sorted(teams, key=lambda t: (pts_map[t], gd_map[t]), reverse=True)
+        position = sorted_teams.index(team) + 1 if team in sorted_teams else len(teams)
+        n_teams = len(teams)
+
+        return {
+            f"{prefix}_season_pts": pts_map.get(team, 0),
+            f"{prefix}_season_pos": position,
+            f"{prefix}_season_pos_pct": round(1 - (position - 1) / max(n_teams - 1, 1), 4),
+            f"{prefix}_season_gd": gd_map.get(team, 0),
+            f"{prefix}_season_played": played_map.get(team, 0),
+        }
+
+    def compute_elo(self, elo_history: pd.DataFrame, home_team: str, away_team: str, match_date: str) -> dict:
+        """해당 경기 직전 ELO 레이팅"""
+        if elo_history is None or elo_history.empty:
+            return {"home_elo": 1500.0, "away_elo": 1500.0, "elo_diff": 0.0}
+
+        before = elo_history[elo_history["date"] < match_date]
+        home_rows = before[before["home_team"] == home_team]
+        away_rows = before[before["away_team"] == away_team]
+
+        home_elo = home_rows["home_elo_before"].iloc[-1] if not home_rows.empty else 1500.0
+        away_elo = away_rows["away_elo_before"].iloc[-1] if not away_rows.empty else 1500.0
+
+        return {
+            "home_elo": round(home_elo, 1),
+            "away_elo": round(away_elo, 1),
+            "elo_diff": round(home_elo - away_elo, 1),
+        }
+
+    def _venue_form(self, df: pd.DataFrame, n: int) -> float:
+        recent = df.sort_values("date").tail(n)
+        if len(recent) == 0:
+            return 0.0
+        return recent["points"].mean()
+
+    def _empty_stats(self, prefix: str) -> dict:
+        keys = ["form_pts", "form_gf", "form_ga", "form_gd",
+                "win_rate", "draw_rate", "loss_rate", "home_form", "away_form"]
+        return {f"{prefix}_{k}": 0.0 for k in keys}
+
+    def compute_h2h(self, matches: pd.DataFrame, home_team: str, away_team: str, as_of_date: str) -> dict:
+        """헤드투헤드 통계"""
+        df = matches[matches["date"] < as_of_date]
+        h2h = df[
+            ((df["home_team"] == home_team) & (df["away_team"] == away_team)) |
+            ((df["home_team"] == away_team) & (df["away_team"] == home_team))
+        ].tail(10)
+
+        if len(h2h) == 0:
+            return {"h2h_home_wins": 0.33, "h2h_draws": 0.33, "h2h_away_wins": 0.33, "h2h_count": 0}
+
+        home_wins = (
+            ((h2h["home_team"] == home_team) & (h2h["result"] == "HOME")).sum() +
+            ((h2h["home_team"] == away_team) & (h2h["result"] == "AWAY")).sum()
+        )
+        draws = (h2h["result"] == "DRAW").sum()
+        away_wins = len(h2h) - home_wins - draws
+        n = len(h2h)
+        return {
+            "h2h_home_wins": home_wins / n,
+            "h2h_draws": draws / n,
+            "h2h_away_wins": away_wins / n,
+            "h2h_count": n,
+        }
+
+    def build_match_features(
+        self,
+        matches: pd.DataFrame,
+        home_team: str,
+        away_team: str,
+        match_date: str,
+        elo_history: pd.DataFrame | None = None,
+        poly_odds: dict | None = None,
+    ) -> dict:
+        """단일 경기에 대한 전체 피처 딕셔너리 생성"""
+        features = {}
+
+        features.update(self.compute_team_stats(matches, home_team, match_date, "home"))
+        features.update(self.compute_team_stats(matches, away_team, match_date, "away"))
+        features.update(self.compute_rest_days(matches, home_team, match_date, "home"))
+        features.update(self.compute_rest_days(matches, away_team, match_date, "away"))
+        features.update(self.compute_attack_defense_strength(matches, home_team, match_date, "home"))
+        features.update(self.compute_attack_defense_strength(matches, away_team, match_date, "away"))
+        features.update(self.compute_season_position(matches, home_team, match_date, "home"))
+        features.update(self.compute_season_position(matches, away_team, match_date, "away"))
+        features.update(self.compute_h2h(matches, home_team, away_team, match_date))
+        features.update(self.compute_elo(elo_history, home_team, away_team, match_date))
+
+        # Polymarket 우승 확률 피처
+        if poly_odds:
+            home_champ = poly_odds.get(home_team, 0.0)
+            away_champ = poly_odds.get(away_team, 0.0)
+            features["poly_home_champ"] = home_champ
+            features["poly_away_champ"] = away_champ
+            features["poly_champ_diff"] = home_champ - away_champ
+            # 시장 내재 경기 승리 확률 (상대 강도 비율)
+            total = home_champ + away_champ
+            if total > 0:
+                features["poly_home_win_implied"] = round(home_champ / total * 0.72, 4)
+                features["poly_away_win_implied"] = round(away_champ / total * 0.72, 4)
+            else:
+                features["poly_home_win_implied"] = 0.36
+                features["poly_away_win_implied"] = 0.36
+        else:
+            features["poly_home_champ"] = 0.0
+            features["poly_away_champ"] = 0.0
+            features["poly_champ_diff"] = 0.0
+            features["poly_home_win_implied"] = 0.36
+            features["poly_away_win_implied"] = 0.36
+
+        features["gd_diff"] = features.get("home_form_gd", 0) - features.get("away_form_gd", 0)
+        features["pts_diff"] = features.get("home_form_pts", 0) - features.get("away_form_pts", 0)
+        features["attack_diff"] = features.get("home_attack_str", 1) - features.get("away_attack_str", 1)
+        features["defense_diff"] = features.get("away_defense_str", 1) - features.get("home_defense_str", 1)
+        features["rest_diff"] = features.get("home_rest_days", 7) - features.get("away_rest_days", 7)
+        features["pos_diff"] = features.get("away_season_pos", 10) - features.get("home_season_pos", 10)
+        return features
+
+    def build_training_dataset(self, matches: pd.DataFrame, poly_odds: dict | None = None) -> pd.DataFrame:
+        """전체 경기 데이터에서 학습용 피처 테이블 생성"""
+        elo = EloRating()
+        elo_history = elo.build_history(matches)
+
+        records = []
+        matches_sorted = matches.sort_values("date").reset_index(drop=True)
+
+        for idx, row in matches_sorted.iterrows():
+            if idx < 20:
+                continue
+            try:
+                feat = self.build_match_features(
+                    matches_sorted, row["home_team"], row["away_team"], row["date"],
+                    elo_history=elo_history, poly_odds=poly_odds,
+                )
+                feat["match_id"] = row.get("match_id", idx)
+                feat["date"] = row["date"]
+                feat["home_team"] = row["home_team"]
+                feat["away_team"] = row["away_team"]
+                feat["result"] = row["result"]
+                records.append(feat)
+            except Exception:
+                continue
+
+        return pd.DataFrame(records)

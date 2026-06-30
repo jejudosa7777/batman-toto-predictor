@@ -1,0 +1,27 @@
+# 환경변수 (API 키 포함 — 절대 커밋 금지)
+.env
+
+# 가상환경
+.venv/
+venv/
+env/
+
+# 파이썬 캐시
+__pycache__/
+*.pyc
+*.pyo
+
+# 학습 데이터 및 모델 가중치 (용량 큼)
+data/
+models/saved/
+models/*.pt
+models/*.pkl
+models/*.joblib
+output/
+state/
+
+# Claude Code 설정
+.claude/
+
+# macOS
+.DS_Store
