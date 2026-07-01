@@ -16,7 +16,6 @@ import pandas as pd
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
-from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score, classification_report
 from sklearn.preprocessing import StandardScaler
 
@@ -198,13 +197,19 @@ class TransformerPredictor:
         epochs: int = 60,
         batch_size: int = 32,
         lr: float = 3e-4,
+        save: bool = True,
     ) -> dict:
         print(f"디바이스: {DEVICE}")
         seqs, jinx, labels = self.build_sequences(train_df, jinx_matrix, fit_scalers=True)
 
-        X_tr_s, X_val_s, X_tr_j, X_val_j, y_tr, y_val = train_test_split(
-            seqs, jinx, labels, test_size=0.2, random_state=42, stratify=labels
-        )
+        # 시계열 데이터이므로 랜덤 분할 대신 시간순 분할 사용
+        # (실제 운영은 항상 "과거로 미래를 예측"하므로, 검증도 동일한 방식이어야 정확도가 낙관적으로 부풀지 않는다)
+        n = len(seqs)
+        split_idx = max(1, int(n * 0.8))
+        split_idx = min(split_idx, n - 1) if n > 1 else split_idx
+        X_tr_s, X_val_s = seqs[:split_idx], seqs[split_idx:]
+        X_tr_j, X_val_j = jinx[:split_idx], jinx[split_idx:]
+        y_tr, y_val = labels[:split_idx], labels[split_idx:]
 
         tr_ds = MatchSequenceDataset(X_tr_s, X_tr_j, y_tr)
         val_ds = MatchSequenceDataset(X_val_s, X_val_j, y_val)
@@ -273,10 +278,13 @@ class TransformerPredictor:
                 trues.extend(label_b.tolist())
 
         acc = accuracy_score(trues, preds)
-        report = classification_report(trues, preds, target_names=["홈승", "무승부", "원정승"])
+        report = classification_report(
+            trues, preds, labels=[0, 1, 2], target_names=["홈승", "무승부", "원정승"], zero_division=0
+        )
 
         self.is_trained = True
-        self.save()
+        if save:
+            self.save()
         return {"accuracy": acc, "report": report, "device": str(DEVICE)}
 
     # ── 파인튜닝 (증분 학습) ──────────────────────────────────
@@ -288,6 +296,7 @@ class TransformerPredictor:
         epochs: int = 20,
         batch_size: int = 16,
         lr: float = 5e-5,
+        save: bool = True,
     ) -> dict:
         """기존 모델 가중치를 유지하며 새 데이터로 추가 학습."""
         if not self.is_trained:
@@ -298,13 +307,17 @@ class TransformerPredictor:
                             if c not in {"match_id", "date", "home_team", "away_team", "result"}])
         if self.stat_dim != new_stat_dim or self.jinx_dim != jinx_matrix.shape[1]:
             print(f"    피처 차원 변경 ({self.stat_dim}→{new_stat_dim}) → 전체 재초기화")
-            return self.train(train_df, jinx_matrix, epochs=epochs * 2, batch_size=batch_size, lr=lr * 10)
+            return self.train(train_df, jinx_matrix, epochs=epochs * 2, batch_size=batch_size, lr=lr * 10, save=save)
 
         seqs, jinx, labels = self.build_sequences(train_df, jinx_matrix, fit_scalers=False)
 
-        X_tr_s, X_val_s, X_tr_j, X_val_j, y_tr, y_val = train_test_split(
-            seqs, jinx, labels, test_size=0.2, random_state=42, stratify=labels
-        )
+        # 시계열 데이터이므로 랜덤 분할 대신 시간순 분할 사용
+        n = len(seqs)
+        split_idx = max(1, int(n * 0.8))
+        split_idx = min(split_idx, n - 1) if n > 1 else split_idx
+        X_tr_s, X_val_s = seqs[:split_idx], seqs[split_idx:]
+        X_tr_j, X_val_j = jinx[:split_idx], jinx[split_idx:]
+        y_tr, y_val = labels[:split_idx], labels[split_idx:]
 
         tr_ds = MatchSequenceDataset(X_tr_s, X_tr_j, y_tr)
         val_ds = MatchSequenceDataset(X_val_s, X_val_j, y_val)
@@ -334,9 +347,12 @@ class TransformerPredictor:
                 trues.extend(label_b.tolist())
 
         acc = accuracy_score(trues, preds)
-        report = classification_report(trues, preds, target_names=["홈승", "무승부", "원정승"])
+        report = classification_report(
+            trues, preds, labels=[0, 1, 2], target_names=["홈승", "무승부", "원정승"], zero_division=0
+        )
 
-        self.save()
+        if save:
+            self.save()
         return {"accuracy": acc, "report": report, "device": str(DEVICE)}
 
     # ── 추론 ─────────────────────────────────────────────────

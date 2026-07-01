@@ -22,6 +22,7 @@ from scrapers.polymarket import PolymarketScraper
 from analysis.feature_engineering import FeatureEngineer
 from analysis.sentiment import SentimentAnalyzer
 from analysis.jinx_encoder import JinxEncoder
+from analysis.blender import PredictionBlender
 from models.predictor import EnsemblePredictor
 from models.transformer_predictor import TransformerPredictor
 
@@ -163,6 +164,8 @@ def recommend_mode(league_name: str, days_ahead: int = 7, use_news: bool = True)
 
     ensemble = EnsemblePredictor()
     tf_predictor = TransformerPredictor(seq_len=10)
+    blender = PredictionBlender()
+    blender.load()
     try:
         ensemble.load()
         tf_predictor.load()
@@ -219,39 +222,10 @@ def recommend_mode(league_name: str, days_ahead: int = 7, use_news: bool = True)
         # 앙상블 예측
         ens_pred = ensemble.predict(features)
 
-        # Transformer + 징크스 예측
+        # Transformer + 징크스 예측 → 블렌더(스태킹)로 결합
         try:
             tf_pred = tf_predictor.predict(features, jinx_feats, jinx_corr)
-            # 앙상블 가중치: Polymarket 있으면 5:3:2, 없으면 6:4
-            if pm_probs:
-                final_probs = {
-                    "홈 승":   round(
-                        ens_pred["probabilities"]["홈 승"] * 0.5 +
-                        tf_pred["probabilities"]["홈 승"] * 0.3 +
-                        pm_probs["poly_home_win"] * 100 * 0.2, 1),
-                    "무승부":  round(
-                        ens_pred["probabilities"]["무승부"] * 0.5 +
-                        tf_pred["probabilities"]["무승부"] * 0.3 +
-                        pm_probs["poly_draw"] * 100 * 0.2, 1),
-                    "원정 승": round(
-                        ens_pred["probabilities"]["원정 승"] * 0.5 +
-                        tf_pred["probabilities"]["원정 승"] * 0.3 +
-                        pm_probs["poly_away_win"] * 100 * 0.2, 1),
-                }
-            else:
-                final_probs = {
-                    "홈 승":   round(ens_pred["probabilities"]["홈 승"] * 0.6 + tf_pred["probabilities"]["홈 승"] * 0.4, 1),
-                    "무승부":  round(ens_pred["probabilities"]["무승부"] * 0.6 + tf_pred["probabilities"]["무승부"] * 0.4, 1),
-                    "원정 승": round(ens_pred["probabilities"]["원정 승"] * 0.6 + tf_pred["probabilities"]["원정 승"] * 0.4, 1),
-                }
-            best = max(final_probs, key=final_probs.get)
-            conf = final_probs[best]
-            prediction = {
-                "prediction": best,
-                "confidence": conf,
-                "confidence_tier": "HIGH" if conf >= 60 else "MEDIUM" if conf >= 45 else "LOW",
-                "probabilities": final_probs,
-            }
+            prediction = blender.blend(ens_pred["probabilities"], tf_pred["probabilities"], pm_probs if pm_probs else None)
         except Exception:
             prediction = ens_pred
 

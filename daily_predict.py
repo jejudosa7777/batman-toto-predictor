@@ -14,6 +14,7 @@ from playwright.async_api import async_playwright
 from scrapers.polymarket import PolymarketScraper
 from analysis.feature_engineering import FeatureEngineer
 from analysis.jinx_encoder import JinxEncoder
+from analysis.blender import PredictionBlender
 from models.predictor import EnsemblePredictor
 from models.transformer_predictor import TransformerPredictor
 from datetime import datetime
@@ -122,6 +123,8 @@ def predict_games(games, gmts):
     jinx_enc = JinxEncoder(min_grade="C", use_model_only=True, neutral_venue=True)
     ensemble = EnsemblePredictor()
     tf = TransformerPredictor(seq_len=10)
+    blender = PredictionBlender()
+    blender.load()
     try:
         ensemble.load()
         tf.load()
@@ -149,37 +152,12 @@ def predict_games(games, gmts):
 
             hc = poly_odds.get(home, 0)
             ac = poly_odds.get(away, 0)
-            tc = hc + ac
-            if tc > 0:
-                fp = {
-                    "홈 승":   ep["probabilities"]["홈 승"]*0.58 + tp["probabilities"]["홈 승"]*0.37 + (hc/tc*0.72)*100*0.05,
-                    "무승부":  ep["probabilities"]["무승부"]*0.65 + tp["probabilities"]["무승부"]*0.35,
-                    "원정 승": ep["probabilities"]["원정 승"]*0.58 + tp["probabilities"]["원정 승"]*0.37 + (ac/tc*0.72)*100*0.05,
-                }
-            else:
-                fp = {
-                    "홈 승":   ep["probabilities"]["홈 승"]*0.60 + tp["probabilities"]["홈 승"]*0.40,
-                    "무승부":  ep["probabilities"]["무승부"]*0.60 + tp["probabilities"]["무승부"]*0.40,
-                    "원정 승": ep["probabilities"]["원정 승"]*0.60 + tp["probabilities"]["원정 승"]*0.40,
-                }
+            mkt_probs = pm.championship_to_match_prob(hc, ac) if (hc + ac) > 0 else None
 
-            # 무승부 보정: 실제 월드컵 무승부 27.8%(정규 시간 기준) 반영
-            gap = abs(fp["홈 승"] - fp["원정 승"])
-            if gap < 5:    draw_boost = 2.5   # 홈-원정 박빙 → 무승부 강하게 부스트
-            elif gap < 10: draw_boost = 1.8
-            elif gap < 20: draw_boost = 1.4
-            else:          draw_boost = 1.1   # 큰 격차에도 소폭 보정
-            fp["무승부"] *= draw_boost
-            _total = sum(fp.values())
-            fp = {k: round(v / _total * 100, 1) for k, v in fp.items()}
-
-            # 무승부 선택 기준: 보정 후 28% 이상이면 무승부
-            draw_pct = fp["무승부"]
-            if draw_pct >= 28 or (gap < 12 and draw_pct > 24):
-                pred = "무승부"
-            else:
-                pred = max(fp, key=fp.get)
-            conf = fp[pred]
+            blend_result = blender.blend(ep["probabilities"], tp["probabilities"], mkt_probs)
+            pred = blend_result["prediction"]
+            fp = blend_result["probabilities"]
+            conf = blend_result["confidence"]
             tier = "🔴" if conf >= 60 else "🟡" if conf >= 45 else "⚪"
 
             # 밸류벳

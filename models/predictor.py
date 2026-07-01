@@ -9,7 +9,6 @@ import pandas as pd
 import pickle
 import os
 from sklearn.preprocessing import LabelEncoder
-from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score, classification_report
 import xgboost as xgb
 import lightgbm as lgb
@@ -39,9 +38,14 @@ class EnsemblePredictor:
         y = df["label"].astype(int).values
         return X, y
 
-    def train(self, df: pd.DataFrame) -> dict:
+    def train(self, df: pd.DataFrame, save: bool = True) -> dict:
         X, y = self._prepare(df)
-        X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+        # 시계열 데이터이므로 랜덤 분할 대신 시간순 분할 사용
+        # (실제 운영은 항상 "과거로 미래를 예측"하므로, 검증도 동일한 방식이어야 정확도가 낙관적으로 부풀지 않는다)
+        split_idx = max(1, int(len(X) * 0.8))
+        split_idx = min(split_idx, len(X) - 1) if len(X) > 1 else split_idx
+        X_train, X_val = X[:split_idx], X[split_idx:]
+        y_train, y_val = y[:split_idx], y[split_idx:]
 
         # XGBoost
         self.xgb_model = xgb.XGBClassifier(
@@ -61,11 +65,14 @@ class EnsemblePredictor:
         self.lgb_model.fit(X_train, y_train, eval_set=[(X_val, y_val)])
 
         self.is_trained = True
-        self.save()
+        if save:
+            self.save()
 
         val_preds = self._ensemble_predict_proba(X_val).argmax(axis=1)
         acc = accuracy_score(y_val, val_preds)
-        report = classification_report(y_val, val_preds, target_names=["홈승", "무승부", "원정승"])
+        report = classification_report(
+            y_val, val_preds, labels=[0, 1, 2], target_names=["홈승", "무승부", "원정승"], zero_division=0
+        )
         return {"accuracy": acc, "report": report, "samples": len(X)}
 
     def _ensemble_predict_proba(self, X: np.ndarray) -> np.ndarray:
