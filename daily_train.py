@@ -16,6 +16,7 @@ from scrapers.football_data import FootballDataClient, LEAGUE_IDS
 from scrapers.polymarket import PolymarketScraper
 from analysis.feature_engineering import FeatureEngineer
 from analysis.jinx_encoder import JinxEncoder
+from analysis.blender import PredictionBlender
 from models.predictor import EnsemblePredictor
 from models.transformer_predictor import TransformerPredictor
 
@@ -64,12 +65,18 @@ def fetch_today_results(league_id, date_str, season: str = None):
     return finished
 
 
-def check_accuracy(finished, matches_df, fe, jinx_enc, ensemble, tf, poly_odds):
+def check_accuracy(finished, matches_df, fe, jinx_enc, ensemble, tf, poly_odds, blender, league):
+    """
+    당일 확정 경기에 대해 예측을 재현하고 실제 결과와 비교.
+    각 경기의 (앙상블/Transformer/시장확률 예측, 실제 결과)를 블렌더 이력 로그에 남겨
+    다음 fit() 호출 때 스태킹 가중치를 재학습하는 데 사용한다.
+    """
     correct, total = 0, 0
     details = []
     today = datetime.now().strftime("%Y-%m-%d")
 
     RESULT_KO = {"HOME": "홈 승", "DRAW": "무승부", "AWAY": "원정 승"}
+    pm = PolymarketScraper()
 
     for m in finished:
         home = m["homeTeam"]["name"]
@@ -85,33 +92,20 @@ def check_accuracy(finished, matches_df, fe, jinx_enc, ensemble, tf, poly_odds):
             jc = jinx_enc.compute_logit_correction(matches_df, home, away, today)
             ep = ensemble.predict(feats)
             tp = tf.predict(feats, jf, jc)
+
             hc = poly_odds.get(home, 0)
             ac = poly_odds.get(away, 0)
-            tc = hc + ac
-            if tc > 0:
-                fp = {
-                    "홈 승":   ep["probabilities"]["홈 승"]*0.58 + tp["probabilities"]["홈 승"]*0.37 + (hc/tc*0.72)*100*0.05,
-                    "무승부":  ep["probabilities"]["무승부"]*0.65 + tp["probabilities"]["무승부"]*0.35,
-                    "원정 승": ep["probabilities"]["원정 승"]*0.58 + tp["probabilities"]["원정 승"]*0.37 + (ac/tc*0.72)*100*0.05,
-                }
-            else:
-                fp = {
-                    "홈 승":   ep["probabilities"]["홈 승"]*0.60 + tp["probabilities"]["홈 승"]*0.40,
-                    "무승부":  ep["probabilities"]["무승부"]*0.60 + tp["probabilities"]["무승부"]*0.40,
-                    "원정 승": ep["probabilities"]["원정 승"]*0.60 + tp["probabilities"]["원정 승"]*0.40,
-                }
-            gap = abs(fp["홈 승"] - fp["원정 승"])
-            if gap < 5:    draw_boost = 2.0
-            elif gap < 10: draw_boost = 1.5
-            elif gap < 20: draw_boost = 1.2
-            else:          draw_boost = 1.0
-            fp["무승부"] *= draw_boost
-            _total = sum(fp.values())
-            fp = {k: round(v / _total * 100, 1) for k, v in fp.items()}
-            if gap < 8 and fp["무승부"] > 18:
-                pred = "무승부"
-            else:
-                pred = max(fp, key=fp.get)
+            mkt_probs = pm.championship_to_match_prob(hc, ac) if (hc + ac) > 0 else None
+
+            blend_result = blender.blend(ep["probabilities"], tp["probabilities"], mkt_probs)
+            pred = blend_result["prediction"]
+            fp = blend_result["probabilities"]
+
+            blender.log_result(
+                today, league, home, away,
+                ep["probabilities"], tp["probabilities"], mkt_probs, actual_key,
+            )
+
             hit = pred == actual
             if hit:
                 correct += 1
@@ -192,17 +186,22 @@ def main(league="월드컵"):
     jinx_enc = JinxEncoder(min_grade="C", use_model_only=True, neutral_venue=is_neutral)
     ensemble = EnsemblePredictor()
     tf = TransformerPredictor(seq_len=10)
+    blender = PredictionBlender()
+    blender.load()
     correct, total, details = 0, 0, []
     try:
         ensemble.load()
         tf.load()
-        correct, total, details = check_accuracy(finished, matches_df, fe, jinx_enc, ensemble, tf, poly_odds)
+        correct, total, details = check_accuracy(finished, matches_df, fe, jinx_enc, ensemble, tf, poly_odds, blender, league)
     except FileNotFoundError:
         pass
 
     # 5. 증분 학습
     print("증분 학습 중...")
     ens_result, tf_result = incremental_train(league, matches_df, poly_odds)
+
+    # 5b. 블렌더(스태킹) 재학습 — 누적된 라벨 이력으로 결합 가중치 갱신
+    blend_fit_result = blender.fit()
 
     # 6. 상태 업데이트
     state["last_trained_date"] = today
@@ -238,6 +237,13 @@ def main(league="월드컵"):
         lines.append(f"🔧 앙상블 재학습: {ens_result['accuracy']*100:.1f}%")
     if tf_result:
         lines.append(f"🔧 Transformer 파인튜닝: {tf_result['accuracy']*100:.1f}%")
+
+    if blend_fit_result:
+        lines.append(f"🧠 블렌더 스태킹 학습: 라벨 {blend_fit_result.get('total_labeled', 0)}건")
+        if "no_market_oof_accuracy" in blend_fit_result:
+            lines.append(f"   (시장확률 無) 워크포워드 정확도: {blend_fit_result['no_market_oof_accuracy']*100:.1f}%")
+        if "with_market_oof_accuracy" in blend_fit_result:
+            lines.append(f"   (시장확률 有) 워크포워드 정확도: {blend_fit_result['with_market_oof_accuracy']*100:.1f}%")
 
     lines.append(f"📦 누적 학습 경기: {state['trained_matches']}건")
 

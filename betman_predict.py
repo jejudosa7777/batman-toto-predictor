@@ -16,6 +16,7 @@ from scrapers.betman_scraper import run_scrape
 from scrapers.polymarket import PolymarketScraper
 from analysis.feature_engineering import FeatureEngineer
 from analysis.jinx_encoder import JinxEncoder
+from analysis.blender import PredictionBlender
 from models.predictor import EnsemblePredictor
 from models.transformer_predictor import TransformerPredictor
 
@@ -94,6 +95,8 @@ def predict_betman_games(user_id: str, user_pw: str, gmts: str = "260074",
     jinx_enc = JinxEncoder(min_grade="C", use_model_only=True, neutral_venue=is_neutral)
     ensemble = EnsemblePredictor()
     tf_predictor = TransformerPredictor(seq_len=10)
+    blender = PredictionBlender()
+    blender.load()
     try:
         ensemble.load()
         tf_predictor.load()
@@ -149,39 +152,15 @@ def predict_betman_games(user_id: str, user_pw: str, gmts: str = "260074",
             ens_pred = ensemble.predict(features)
             tf_pred = tf_predictor.predict(features, jinx_feats, jinx_corr)
 
-            # Polymarket 보정
+            # Polymarket 우승확률 → 경기 승리확률 변환 후 블렌더로 결합
             pm_home = poly_odds.get(home, 0.0)
             pm_away = poly_odds.get(away, 0.0)
-            total_champ = pm_home + pm_away
-            if total_champ > 0:
-                pm_probs = {
-                    "poly_home_win": pm_home / total_champ * 0.72,
-                    "poly_away_win": pm_away / total_champ * 0.72,
-                    "poly_draw": 0.28,
-                }
-                final = {
-                    "홈 승":   round(ens_pred["probabilities"]["홈 승"]*0.5 +
-                                    tf_pred["probabilities"]["홈 승"]*0.3 +
-                                    pm_probs["poly_home_win"]*100*0.2, 1),
-                    "무승부":  round(ens_pred["probabilities"]["무승부"]*0.5 +
-                                    tf_pred["probabilities"]["무승부"]*0.3 +
-                                    pm_probs["poly_draw"]*100*0.2, 1),
-                    "원정 승": round(ens_pred["probabilities"]["원정 승"]*0.5 +
-                                    tf_pred["probabilities"]["원정 승"]*0.3 +
-                                    pm_probs["poly_away_win"]*100*0.2, 1),
-                }
-            else:
-                final = {
-                    "홈 승":   round(ens_pred["probabilities"]["홈 승"]*0.6 +
-                                    tf_pred["probabilities"]["홈 승"]*0.4, 1),
-                    "무승부":  round(ens_pred["probabilities"]["무승부"]*0.6 +
-                                    tf_pred["probabilities"]["무승부"]*0.4, 1),
-                    "원정 승": round(ens_pred["probabilities"]["원정 승"]*0.6 +
-                                    tf_pred["probabilities"]["원정 승"]*0.4, 1),
-                }
+            mkt_probs = pm_scraper.championship_to_match_prob(pm_home, pm_away) if (pm_home + pm_away) > 0 else None
 
-            pred = max(final, key=final.get)
-            conf = final[pred]
+            blend_result = blender.blend(ens_pred["probabilities"], tf_pred["probabilities"], mkt_probs)
+            final = blend_result["probabilities"]
+            pred = blend_result["prediction"]
+            conf = blend_result["confidence"]
             tier = "★★★" if conf >= 60 else "★★☆" if conf >= 45 else "★☆☆"
 
             # 밸류벳 분석
