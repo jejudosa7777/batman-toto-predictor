@@ -13,10 +13,8 @@ load_dotenv()
 from playwright.async_api import async_playwright
 from scrapers.polymarket import PolymarketScraper
 from analysis.feature_engineering import FeatureEngineer
-from analysis.jinx_encoder import JinxEncoder
 from analysis.blender import PredictionBlender
 from models.predictor import EnsemblePredictor
-from models.transformer_predictor import TransformerPredictor
 from datetime import datetime
 
 WORKDIR = os.path.dirname(__file__)
@@ -119,15 +117,12 @@ def predict_games(games, gmts):
         return "오늘 베트맨에 등록된 월드컵 경기가 없습니다."
 
     matches = pd.read_csv(os.path.join(WORKDIR, "data/processed/월드컵_matches.csv"))
-    fe = FeatureEngineer(n_form=5)
-    jinx_enc = JinxEncoder(min_grade="C", use_model_only=True, neutral_venue=True)
+    fe = FeatureEngineer(n_form=5, is_neutral=True)
     ensemble = EnsemblePredictor()
-    tf = TransformerPredictor(seq_len=10)
     blender = PredictionBlender()
     blender.load()
     try:
         ensemble.load()
-        tf.load()
     except FileNotFoundError:
         return "모델 파일 없음. train 먼저 실행 필요."
 
@@ -145,16 +140,13 @@ def predict_games(games, gmts):
         oh, od, oa = g["oh"], g["od"], g["oa"]
         try:
             feats = fe.build_match_features(matches, home, away, today, poly_odds=poly_odds)
-            jf = jinx_enc.get_input_features(matches, home, away, today)
-            jc = jinx_enc.compute_logit_correction(matches, home, away, today)
             ep = ensemble.predict(feats)
-            tp = tf.predict(feats, jf, jc)
 
             hc = poly_odds.get(home, 0)
             ac = poly_odds.get(away, 0)
             mkt_probs = pm.championship_to_match_prob(hc, ac) if (hc + ac) > 0 else None
 
-            blend_result = blender.blend(ep["probabilities"], tp["probabilities"], mkt_probs)
+            blend_result = blender.blend(ep["probabilities"], None, mkt_probs)
             pred = blend_result["prediction"]
             fp = blend_result["probabilities"]
             conf = blend_result["confidence"]

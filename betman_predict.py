@@ -16,7 +16,7 @@ from scrapers.betman_scraper import run_scrape
 from scrapers.polymarket import PolymarketScraper
 from analysis.feature_engineering import FeatureEngineer
 from analysis.jinx_encoder import JinxEncoder
-from analysis.blender import PredictionBlender
+from analysis.blender import PredictionBlender, TRANSFORMER_DISABLED_LEAGUES
 from models.predictor import EnsemblePredictor
 from models.transformer_predictor import TransformerPredictor
 
@@ -90,16 +90,18 @@ def predict_betman_games(user_id: str, user_pw: str, gmts: str = "260074",
     # ── 모델 로드 ──────────────────────────────────────────────
     print("\n[2] 모델 로드 중...")
     matches = pd.read_csv(f"./data/processed/{league}_matches.csv")
-    fe = FeatureEngineer(n_form=5)
     is_neutral = league in NEUTRAL_VENUES
+    use_transformer = league not in TRANSFORMER_DISABLED_LEAGUES
+    fe = FeatureEngineer(n_form=5, is_neutral=is_neutral)
     jinx_enc = JinxEncoder(min_grade="C", use_model_only=True, neutral_venue=is_neutral)
     ensemble = EnsemblePredictor()
-    tf_predictor = TransformerPredictor(seq_len=10)
+    tf_predictor = TransformerPredictor(seq_len=10) if use_transformer else None
     blender = PredictionBlender()
     blender.load()
     try:
         ensemble.load()
-        tf_predictor.load()
+        if tf_predictor is not None:
+            tf_predictor.load()
     except FileNotFoundError:
         print("  모델 없음 → python app.py --mode train --league 월드컵 먼저 실행")
         return
@@ -150,14 +152,16 @@ def predict_betman_games(user_id: str, user_pw: str, gmts: str = "260074",
             jinx_feats = jinx_enc.get_input_features(matches, home, away, game_date)
             jinx_corr = jinx_enc.compute_logit_correction(matches, home, away, game_date)
             ens_pred = ensemble.predict(features)
-            tf_pred = tf_predictor.predict(features, jinx_feats, jinx_corr)
+            tf_probs = None
+            if tf_predictor is not None:
+                tf_probs = tf_predictor.predict(features, jinx_feats, jinx_corr)["probabilities"]
 
             # Polymarket 우승확률 → 경기 승리확률 변환 후 블렌더로 결합
             pm_home = poly_odds.get(home, 0.0)
             pm_away = poly_odds.get(away, 0.0)
             mkt_probs = pm_scraper.championship_to_match_prob(pm_home, pm_away) if (pm_home + pm_away) > 0 else None
 
-            blend_result = blender.blend(ens_pred["probabilities"], tf_pred["probabilities"], mkt_probs)
+            blend_result = blender.blend(ens_pred["probabilities"], tf_probs, mkt_probs)
             final = blend_result["probabilities"]
             pred = blend_result["prediction"]
             conf = blend_result["confidence"]

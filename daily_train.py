@@ -16,7 +16,7 @@ from scrapers.football_data import FootballDataClient, LEAGUE_IDS
 from scrapers.polymarket import PolymarketScraper
 from analysis.feature_engineering import FeatureEngineer
 from analysis.jinx_encoder import JinxEncoder
-from analysis.blender import PredictionBlender
+from analysis.blender import PredictionBlender, TRANSFORMER_DISABLED_LEAGUES
 from models.predictor import EnsemblePredictor
 from models.transformer_predictor import TransformerPredictor
 
@@ -88,22 +88,24 @@ def check_accuracy(finished, matches_df, fe, jinx_enc, ensemble, tf, poly_odds, 
 
         try:
             feats = fe.build_match_features(matches_df, home, away, today, poly_odds=poly_odds)
-            jf = jinx_enc.get_input_features(matches_df, home, away, today)
-            jc = jinx_enc.compute_logit_correction(matches_df, home, away, today)
             ep = ensemble.predict(feats)
-            tp = tf.predict(feats, jf, jc)
+            tf_probs = None
+            if tf is not None:
+                jf = jinx_enc.get_input_features(matches_df, home, away, today)
+                jc = jinx_enc.compute_logit_correction(matches_df, home, away, today)
+                tf_probs = tf.predict(feats, jf, jc)["probabilities"]
 
             hc = poly_odds.get(home, 0)
             ac = poly_odds.get(away, 0)
             mkt_probs = pm.championship_to_match_prob(hc, ac) if (hc + ac) > 0 else None
 
-            blend_result = blender.blend(ep["probabilities"], tp["probabilities"], mkt_probs)
+            blend_result = blender.blend(ep["probabilities"], tf_probs, mkt_probs)
             pred = blend_result["prediction"]
             fp = blend_result["probabilities"]
 
             blender.log_result(
                 today, league, home, away,
-                ep["probabilities"], tp["probabilities"], mkt_probs, actual_key,
+                ep["probabilities"], tf_probs, mkt_probs, actual_key,
             )
 
             hit = pred == actual
@@ -118,8 +120,8 @@ def check_accuracy(finished, matches_df, fe, jinx_enc, ensemble, tf, poly_odds, 
 
 
 def incremental_train(league, matches_df, poly_odds):
-    fe = FeatureEngineer(n_form=5)
     is_neutral = league in {"월드컵", "챔피언스리그"}
+    fe = FeatureEngineer(n_form=5, is_neutral=is_neutral)
     jinx_enc = JinxEncoder(min_grade="C", use_model_only=True, neutral_venue=is_neutral)
 
     train_df = fe.build_training_dataset(matches_df, poly_odds=poly_odds if poly_odds else None)
@@ -128,6 +130,9 @@ def incremental_train(league, matches_df, poly_odds):
 
     ensemble = EnsemblePredictor()
     ens_result = ensemble.train(train_df)
+
+    if league in TRANSFORMER_DISABLED_LEAGUES:
+        return ens_result, None
 
     jinx_rows = []
     for _, row in train_df.iterrows():
@@ -182,16 +187,18 @@ def main(league="월드컵"):
 
     # 4. 적중률 확인 (학습 전 현재 모델 기준)
     is_neutral = league in {"월드컵", "챔피언스리그"}
-    fe = FeatureEngineer(n_form=5)
+    use_transformer = league not in TRANSFORMER_DISABLED_LEAGUES
+    fe = FeatureEngineer(n_form=5, is_neutral=is_neutral)
     jinx_enc = JinxEncoder(min_grade="C", use_model_only=True, neutral_venue=is_neutral)
     ensemble = EnsemblePredictor()
-    tf = TransformerPredictor(seq_len=10)
+    tf = TransformerPredictor(seq_len=10) if use_transformer else None
     blender = PredictionBlender()
     blender.load()
     correct, total, details = 0, 0, []
     try:
         ensemble.load()
-        tf.load()
+        if tf is not None:
+            tf.load()
         correct, total, details = check_accuracy(finished, matches_df, fe, jinx_enc, ensemble, tf, poly_odds, blender, league)
     except FileNotFoundError:
         pass

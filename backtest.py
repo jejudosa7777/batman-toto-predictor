@@ -21,7 +21,7 @@ import pandas as pd
 
 from analysis.feature_engineering import FeatureEngineer
 from analysis.jinx_encoder import JinxEncoder
-from analysis.blender import PredictionBlender
+from analysis.blender import PredictionBlender, TRANSFORMER_DISABLED_LEAGUES
 from models.predictor import EnsemblePredictor
 from models.transformer_predictor import TransformerPredictor
 
@@ -30,7 +30,12 @@ NEUTRAL_VENUES = {"월드컵", "챔피언스리그"}
 RESULT_KEY = {"홈 승": "HOME", "무승부": "DRAW", "원정 승": "AWAY"}
 
 
-def run_backtest(league: str, retrain_every: int = 10, warmup: int = 40):
+def run_backtest(
+    league: str, retrain_every: int = 10, warmup: int = 40, use_transformer: bool | None = None,
+    n_estimators: int = 300, max_depth: int = 5, learning_rate: float = 0.05,
+):
+    if use_transformer is None:
+        use_transformer = league not in TRANSFORMER_DISABLED_LEAGUES
     cache_path = os.path.join(WORKDIR, "data/processed", f"{league}_matches.csv")
     if not os.path.exists(cache_path):
         print(f"경기 데이터 없음: {cache_path}")
@@ -43,10 +48,10 @@ def run_backtest(league: str, retrain_every: int = 10, warmup: int = 40):
         return
 
     is_neutral = league in NEUTRAL_VENUES
-    fe = FeatureEngineer(n_form=5)
+    fe = FeatureEngineer(n_form=5, is_neutral=is_neutral)
     jinx_enc = JinxEncoder(min_grade="C", use_model_only=True, neutral_venue=is_neutral)
 
-    ensemble = EnsemblePredictor()
+    ensemble = EnsemblePredictor(n_estimators=n_estimators, max_depth=max_depth, learning_rate=learning_rate)
     tf = TransformerPredictor(seq_len=10)
 
     # 프로덕션 로그/모델과 완전히 분리된 백테스트 전용 블렌더
@@ -69,11 +74,12 @@ def run_backtest(league: str, retrain_every: int = 10, warmup: int = 40):
             if len(train_df) < 15:
                 continue
             ensemble.train(train_df, save=False)
-            jinx_matrix = np.stack([
-                jinx_enc.get_input_features(history, r["home_team"], r["away_team"], r["date"])
-                for _, r in train_df.iterrows()
-            ])
-            tf.train(train_df, jinx_matrix, epochs=40, save=False)
+            if use_transformer:
+                jinx_matrix = np.stack([
+                    jinx_enc.get_input_features(history, r["home_team"], r["away_team"], r["date"])
+                    for _, r in train_df.iterrows()
+                ])
+                tf.train(train_df, jinx_matrix, epochs=40, save=False)
             trained_once = True
 
         row = matches.iloc[idx]
@@ -81,12 +87,14 @@ def run_backtest(league: str, retrain_every: int = 10, warmup: int = 40):
 
         try:
             feats = fe.build_match_features(history, home, away, date)
-            jf = jinx_enc.get_input_features(history, home, away, date)
-            jc = jinx_enc.compute_logit_correction(history, home, away, date)
             ep = ensemble.predict(feats)
-            tp = tf.predict(feats, jf, jc)
+            tp_probs = None
+            if use_transformer:
+                jf = jinx_enc.get_input_features(history, home, away, date)
+                jc = jinx_enc.compute_logit_correction(history, home, away, date)
+                tp_probs = tf.predict(feats, jf, jc)["probabilities"]
 
-            result = blender.blend(ep["probabilities"], tp["probabilities"])
+            result = blender.blend(ep["probabilities"], tp_probs)
             pred_key = RESULT_KEY[result["prediction"]]
             hit = pred_key == actual_key
             correct += int(hit)
@@ -97,7 +105,7 @@ def run_backtest(league: str, retrain_every: int = 10, warmup: int = 40):
                 "confidence": result["confidence"],
             })
 
-            blender.log_result(date, league, home, away, ep["probabilities"], tp["probabilities"], None, actual_key)
+            blender.log_result(date, league, home, away, ep["probabilities"], tp_probs, None, actual_key)
             if total % 20 == 0:
                 blender.fit()
         except Exception:
@@ -121,5 +129,13 @@ if __name__ == "__main__":
     parser.add_argument("--league", default="월드컵")
     parser.add_argument("--retrain-every", type=int, default=10, help="N경기마다 모델 재학습")
     parser.add_argument("--warmup", type=int, default=40, help="첫 예측 전 최소 과거 경기 수")
+    parser.add_argument("--transformer", dest="transformer", action="store_true", default=None, help="Transformer 강제 사용")
+    parser.add_argument("--no-transformer", dest="transformer", action="store_false", help="Transformer 미사용 (리그 기본값 무시)")
+    parser.add_argument("--n-estimators", type=int, default=300)
+    parser.add_argument("--max-depth", type=int, default=5)
+    parser.add_argument("--learning-rate", type=float, default=0.05)
     args = parser.parse_args()
-    run_backtest(args.league, args.retrain_every, args.warmup)
+    run_backtest(
+        args.league, args.retrain_every, args.warmup, use_transformer=args.transformer,
+        n_estimators=args.n_estimators, max_depth=args.max_depth, learning_rate=args.learning_rate,
+    )

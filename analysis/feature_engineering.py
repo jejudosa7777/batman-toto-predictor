@@ -59,8 +59,14 @@ class EloRating:
 
 
 class FeatureEngineer:
-    def __init__(self, n_form: int = 5):
+    def __init__(self, n_form: int = 5, is_neutral: bool = False):
+        """
+        is_neutral: 중립 경기장 리그(월드컵, 챔피언스리그)면 ELO의 홈 어드밴티지
+        보너스(+100)를 0으로 둔다. "홈"이 실제 홈구장이 아니라 단순 대진표상
+        먼저 나열된 팀일 뿐이라, 고정 홈 보정을 주면 홈 예측 편향이 생긴다.
+        """
         self.n_form = n_form
+        self.is_neutral = is_neutral
         self._elo_history: pd.DataFrame | None = None
         self._league_avg_gf: float = 1.5
 
@@ -139,7 +145,10 @@ class FeatureEngineer:
         if df.empty:
             return {f"{prefix}_season_pts": 0, f"{prefix}_season_pos": 10}
 
-        teams = set(df["home_team"]) | set(df["away_team"])
+        # set()의 순회 순서는 해시 시드에 따라 프로세스마다 달라진다. 정렬해두지
+        # 않으면 아래 순위 동점자 처리(sorted의 stable tie-break)가 실행할 때마다
+        # 바뀌어 학습/백테스트 결과가 재현되지 않는다.
+        teams = sorted(set(df["home_team"]) | set(df["away_team"]))
         pts_map = {t: 0 for t in teams}
         gd_map = {t: 0 for t in teams}
         played_map = {t: 0 for t in teams}
@@ -237,6 +246,13 @@ class FeatureEngineer:
         """단일 경기에 대한 전체 피처 딕셔너리 생성"""
         features = {}
 
+        # 학습(build_training_dataset)에서는 실제 시점별 ELO 이력을 넘겨주지만,
+        # 추론 시 elo_history를 안 넘기면 지금까지 이 함수는 항상 1500/1500/0
+        # 이라는 상수만 반환했다 (학습-추론 피처 불일치). 매번 새로 계산해
+        # 학습 때와 동일하게 실제 ELO 값이 들어가도록 한다.
+        if elo_history is None:
+            elo_history = EloRating(home_advantage=0.0 if self.is_neutral else 100.0).build_history(matches)
+
         features.update(self.compute_team_stats(matches, home_team, match_date, "home"))
         features.update(self.compute_team_stats(matches, away_team, match_date, "away"))
         features.update(self.compute_rest_days(matches, home_team, match_date, "home"))
@@ -280,7 +296,7 @@ class FeatureEngineer:
 
     def build_training_dataset(self, matches: pd.DataFrame, poly_odds: dict | None = None) -> pd.DataFrame:
         """전체 경기 데이터에서 학습용 피처 테이블 생성"""
-        elo = EloRating()
+        elo = EloRating(home_advantage=0.0 if self.is_neutral else 100.0)
         elo_history = elo.build_history(matches)
 
         records = []

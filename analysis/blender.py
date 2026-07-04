@@ -30,10 +30,15 @@ MKT_KEY_MAP = {"홈 승": "poly_home_win", "무승부": "poly_draw", "원정 승
 LOG_COLUMNS = [
     "date", "league", "home_team", "away_team",
     "ens_home", "ens_draw", "ens_away",
-    "tf_home", "tf_draw", "tf_away",
+    "tf_home", "tf_draw", "tf_away", "has_tf",
     "mkt_home", "mkt_draw", "mkt_away", "has_market",
     "actual",
 ]
+
+# Transformer를 아예 쓰지 않는 리그 — 데이터가 너무 적어(<100경기) 학습이
+# 사실상 노이즈에 가까웠음(재학습해도 검증 정확도 40%대, 매치업이 달라져도
+# 출력이 거의 동일). 데이터가 훨씬 많은 리그(EPL 등)에서는 계속 사용한다.
+TRANSFORMER_DISABLED_LEAGUES = {"월드컵"}
 
 # 라벨링된 이력이 이 값 이상 쌓여야 해당 서브셋(시장확률 유/무) 메타모델을 학습
 MIN_SUBSET_SAMPLES = 20
@@ -45,6 +50,12 @@ WALKFORWARD_STEP = 5
 DEFAULT_WEIGHTS_WITH_MARKET = {"ens": 0.58, "tf": 0.37, "mkt": 0.05}
 DEFAULT_WEIGHTS_NO_MARKET = {"ens": 0.60, "tf": 0.40, "mkt": 0.0}
 
+# 샘플이 MIN_SUBSET_SAMPLES를 막 넘긴 시점의 로지스틱 회귀는 여전히 분산이 크다.
+# N=20에서 갑자기 100% 학습된 가중치로 전환하는 대신, 학습 데이터가 이 pseudo-count
+# 만큼 더 쌓일 때까지 학습된 예측과 고정 가중치 예측을 N/(N+K) 비율로 섞는다
+# (경험적 베이즈 축소/shrinkage). N이 커질수록 학습된 가중치 비중이 점점 커진다.
+SHRINKAGE_PSEUDO_COUNT = 40
+
 
 class PredictionBlender:
     """앙상블 + Transformer + 시장확률을 스태킹으로 결합하고, 결과가 쌓일수록 재학습."""
@@ -54,8 +65,18 @@ class PredictionBlender:
         self.model_path = model_path or BLENDER_PATH
         self.clf: LogisticRegression | None = None
         self.clf_no_market: LogisticRegression | None = None
+        # Transformer 미사용(콩고DR/카보베르데 등 신규팀 급증, 데이터 부족 리그)
+        # 서브셋 전용 메타모델 — 앙상블(+시장확률)만으로 학습
+        self.clf_no_tf_market: LogisticRegression | None = None
+        self.clf_no_tf_no_market: LogisticRegression | None = None
         self.draw_calibrator: IsotonicRegression | None = None
         self.is_trained = False
+        # 각 서브모델이 학습된 샘플 수 — shrinkage 가중치 계산에 사용
+        self.n_market_samples = 0
+        self.n_no_market_samples = 0
+        self.n_no_tf_market_samples = 0
+        self.n_no_tf_no_market_samples = 0
+        self.n_draw_samples = 0
 
     # ------------------------------------------------------------------ #
     # 이력 로그
@@ -64,17 +85,19 @@ class PredictionBlender:
     def log_result(
         self,
         date: str, league: str, home_team: str, away_team: str,
-        ens_probs: dict, tf_probs: dict, mkt_probs: dict | None, actual: str,
+        ens_probs: dict, tf_probs: dict | None, mkt_probs: dict | None, actual: str,
     ):
-        """확정된 경기 결과와 각 모델의 예측을 이력 로그에 upsert."""
+        """확정된 경기 결과와 각 모델의 예측을 이력 로그에 upsert. tf_probs=None이면 해당 리그가 Transformer 미사용임을 기록."""
         os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
         row = {
             "date": date, "league": league,
             "home_team": home_team, "away_team": away_team,
             "ens_home": ens_probs["홈 승"] / 100, "ens_draw": ens_probs["무승부"] / 100,
             "ens_away": ens_probs["원정 승"] / 100,
-            "tf_home": tf_probs["홈 승"] / 100, "tf_draw": tf_probs["무승부"] / 100,
-            "tf_away": tf_probs["원정 승"] / 100,
+            "tf_home": (tf_probs or {}).get("홈 승", 0.0) / 100,
+            "tf_draw": (tf_probs or {}).get("무승부", 0.0) / 100,
+            "tf_away": (tf_probs or {}).get("원정 승", 0.0) / 100,
+            "has_tf": tf_probs is not None,
             "mkt_home": (mkt_probs or {}).get("poly_home_win", 0.0),
             "mkt_draw": (mkt_probs or {}).get("poly_draw", 0.0),
             "mkt_away": (mkt_probs or {}).get("poly_away_win", 0.0),
@@ -132,49 +155,63 @@ class PredictionBlender:
             return None
         labeled = labeled.sort_values("date").reset_index(drop=True)
         labeled["has_market"] = labeled["has_market"].astype(bool)
+        if "has_tf" not in labeled.columns:
+            labeled["has_tf"] = True
+        labeled["has_tf"] = labeled["has_tf"].astype(bool)
 
         result: dict = {"total_labeled": int(len(labeled))}
         oof_gaps, oof_draws = [], []
 
-        without_mkt = labeled[~labeled["has_market"]].reset_index(drop=True)
-        with_mkt = labeled[labeled["has_market"]].reset_index(drop=True)
-
-        if len(without_mkt) >= MIN_SUBSET_SAMPLES:
-            cols = ["ens_home", "ens_draw", "ens_away", "tf_home", "tf_draw", "tf_away"]
-            X = without_mkt[cols].values
-            y = without_mkt["actual"].map(RESULT_MAP).astype(int).values
+        def _fit_subset(subset: pd.DataFrame, cols: list, min_samples=MIN_SUBSET_SAMPLES):
+            if len(subset) < min_samples:
+                return None, 0, None
+            X = subset[cols].values
+            y = subset["actual"].map(RESULT_MAP).astype(int).values
             oof = self._walk_forward_oof(X, y)
             valid = ~np.isnan(oof[:, 0])
+            acc = None
             if valid.sum() >= 5:
-                result["no_market_oof_accuracy"] = float(accuracy_score(y[valid], oof[valid].argmax(axis=1)))
+                acc = float(accuracy_score(y[valid], oof[valid].argmax(axis=1)))
                 oof_gaps.append(np.abs(oof[valid, 0] - oof[valid, 2]))
                 oof_draws.append((y[valid] == RESULT_MAP["DRAW"]).astype(float))
-            result["no_market_samples"] = int(len(without_mkt))
-            self.clf_no_market = LogisticRegression(max_iter=1000)
-            self.clf_no_market.fit(X, y)
+            clf = LogisticRegression(max_iter=1000)
+            clf.fit(X, y)
+            return clf, int(len(subset)), acc
 
-        if len(with_mkt) >= MIN_SUBSET_SAMPLES:
-            cols = ["ens_home", "ens_draw", "ens_away", "tf_home", "tf_draw", "tf_away",
-                    "mkt_home", "mkt_draw", "mkt_away"]
-            X = with_mkt[cols].values
-            y = with_mkt["actual"].map(RESULT_MAP).astype(int).values
-            oof = self._walk_forward_oof(X, y)
-            valid = ~np.isnan(oof[:, 0])
-            if valid.sum() >= 5:
-                result["with_market_oof_accuracy"] = float(accuracy_score(y[valid], oof[valid].argmax(axis=1)))
-                oof_gaps.append(np.abs(oof[valid, 0] - oof[valid, 2]))
-                oof_draws.append((y[valid] == RESULT_MAP["DRAW"]).astype(float))
-            result["with_market_samples"] = int(len(with_mkt))
-            self.clf = LogisticRegression(max_iter=1000)
-            self.clf.fit(X, y)
+        has_tf = labeled["has_tf"]
+        has_mkt = labeled["has_market"]
+
+        tf_cols = ["ens_home", "ens_draw", "ens_away", "tf_home", "tf_draw", "tf_away"]
+        no_tf_cols = ["ens_home", "ens_draw", "ens_away"]
+        mkt_cols = ["mkt_home", "mkt_draw", "mkt_away"]
+
+        subsets = {
+            "no_market": (labeled[has_tf & ~has_mkt], tf_cols, "clf_no_market", "n_no_market_samples"),
+            "with_market": (labeled[has_tf & has_mkt], tf_cols + mkt_cols, "clf", "n_market_samples"),
+            "no_tf_no_market": (labeled[~has_tf & ~has_mkt], no_tf_cols, "clf_no_tf_no_market", "n_no_tf_no_market_samples"),
+            "no_tf_with_market": (labeled[~has_tf & has_mkt], no_tf_cols + mkt_cols, "clf_no_tf_market", "n_no_tf_market_samples"),
+        }
+        for name, (subset, cols, clf_attr, n_attr) in subsets.items():
+            subset = subset.reset_index(drop=True)
+            clf, n, acc = _fit_subset(subset, cols)
+            if clf is not None:
+                setattr(self, clf_attr, clf)
+                setattr(self, n_attr, n)
+                result[f"{name}_samples"] = n
+                if acc is not None:
+                    result[f"{name}_oof_accuracy"] = acc
 
         if oof_gaps:
             gaps = np.concatenate(oof_gaps)
             draws = np.concatenate(oof_draws)
             self.draw_calibrator = IsotonicRegression(out_of_bounds="clip", y_min=0.0, y_max=1.0)
             self.draw_calibrator.fit(gaps, draws)
+            self.n_draw_samples = int(len(gaps))
 
-        self.is_trained = self.clf is not None or self.clf_no_market is not None
+        self.is_trained = any([
+            self.clf is not None, self.clf_no_market is not None,
+            self.clf_no_tf_market is not None, self.clf_no_tf_no_market is not None,
+        ])
         if self.is_trained:
             self.save()
         return result
@@ -183,54 +220,101 @@ class PredictionBlender:
     # 추론
     # ------------------------------------------------------------------ #
 
-    def blend(self, ens_probs: dict, tf_probs: dict, mkt_probs: dict | None = None) -> dict:
+    def blend(self, ens_probs: dict, tf_probs: dict | None, mkt_probs: dict | None = None) -> dict:
         """
         학습된 메타모델이 있으면 스태킹 예측, 없으면 기본 고정 가중치로 폴백.
+        tf_probs=None이면 Transformer 없이 앙상블(+시장확률)만으로 결합한다
+        (데이터가 적어 Transformer가 노이즈에 가까운 리그용).
         반환: {"prediction", "confidence", "confidence_tier", "probabilities", "is_learned"}
         """
         has_market = bool(mkt_probs) and (
             mkt_probs.get("poly_home_win", 0) + mkt_probs.get("poly_away_win", 0) > 0
         )
-        x_ens_tf = [ens_probs[k] / 100 for k in PROB_KEYS] + [tf_probs[k] / 100 for k in PROB_KEYS]
+        has_tf = tf_probs is not None
+        x_ens = [ens_probs[k] / 100 for k in PROB_KEYS]
+        x_ens_tf = x_ens + ([tf_probs[k] / 100 for k in PROB_KEYS] if has_tf else [])
         learned = False
 
-        if has_market and self.clf is not None:
+        # 고정 가중치 예측은 항상 계산해둔다 — 학습된 메타모델이 있어도
+        # shrinkage로 섞을 기준선(prior)이 필요하기 때문.
+        if has_tf:
+            w = DEFAULT_WEIGHTS_WITH_MARKET if has_market else DEFAULT_WEIGHTS_NO_MARKET
+        else:
+            # tf 몫을 걷어내고 ens/mkt 비율을 그대로 유지한 채 재정규화
+            base = DEFAULT_WEIGHTS_WITH_MARKET if has_market else DEFAULT_WEIGHTS_NO_MARKET
+            total = base["ens"] + base["mkt"]
+            w = {"ens": base["ens"] / total, "tf": 0.0, "mkt": base["mkt"] / total}
+        default_probs = {}
+        for k in PROB_KEYS:
+            v = ens_probs[k] * w["ens"]
+            if has_tf:
+                v += tf_probs[k] * w["tf"]
+            if has_market:
+                v += mkt_probs.get(MKT_KEY_MAP[k], 0.0) * 100 * w["mkt"]
+            default_probs[k] = v
+
+        learned_probs = None
+        n_samples = 0
+        if has_tf and has_market and self.clf is not None:
             x = x_ens_tf + [
                 mkt_probs.get("poly_home_win", 0.0),
                 mkt_probs.get("poly_draw", 0.0),
                 mkt_probs.get("poly_away_win", 0.0),
             ]
             proba = self._safe_predict_proba(self.clf, np.array([x]))[0]
-            probs = {RESULT_LABEL[i]: proba[i] * 100 for i in range(3)}
-            learned = True
-        elif not has_market and self.clf_no_market is not None:
+            learned_probs = {RESULT_LABEL[i]: proba[i] * 100 for i in range(3)}
+            n_samples = self.n_market_samples
+        elif has_tf and not has_market and self.clf_no_market is not None:
             proba = self._safe_predict_proba(self.clf_no_market, np.array([x_ens_tf]))[0]
-            probs = {RESULT_LABEL[i]: proba[i] * 100 for i in range(3)}
+            learned_probs = {RESULT_LABEL[i]: proba[i] * 100 for i in range(3)}
+            n_samples = self.n_no_market_samples
+        elif not has_tf and has_market and self.clf_no_tf_market is not None:
+            x = x_ens + [
+                mkt_probs.get("poly_home_win", 0.0),
+                mkt_probs.get("poly_draw", 0.0),
+                mkt_probs.get("poly_away_win", 0.0),
+            ]
+            proba = self._safe_predict_proba(self.clf_no_tf_market, np.array([x]))[0]
+            learned_probs = {RESULT_LABEL[i]: proba[i] * 100 for i in range(3)}
+            n_samples = self.n_no_tf_market_samples
+        elif not has_tf and not has_market and self.clf_no_tf_no_market is not None:
+            proba = self._safe_predict_proba(self.clf_no_tf_no_market, np.array([x_ens]))[0]
+            learned_probs = {RESULT_LABEL[i]: proba[i] * 100 for i in range(3)}
+            n_samples = self.n_no_tf_no_market_samples
+
+        if learned_probs is not None:
+            # N/(N+K) shrinkage: 라벨이 적을수록 고정 가중치(prior) 쪽으로,
+            # 많이 쌓일수록 학습된 스태킹 쪽으로 서서히 이동한다.
+            shrink_w = n_samples / (n_samples + SHRINKAGE_PSEUDO_COUNT)
+            probs = {
+                k: shrink_w * learned_probs[k] + (1 - shrink_w) * default_probs[k]
+                for k in PROB_KEYS
+            }
             learned = True
         else:
-            w = DEFAULT_WEIGHTS_WITH_MARKET if has_market else DEFAULT_WEIGHTS_NO_MARKET
-            probs = {}
-            for k in PROB_KEYS:
-                v = ens_probs[k] * w["ens"] + tf_probs[k] * w["tf"]
-                if has_market:
-                    v += mkt_probs.get(MKT_KEY_MAP[k], 0.0) * 100 * w["mkt"]
-                probs[k] = v
+            probs = default_probs
 
-        # 무승부 보정: 학습된 isotonic 보정이 있으면 사용, 없으면 기존 gap 기반 고정 부스트
+        # 무승부 보정: 학습된 isotonic 보정이 있으면 shrinkage로 섞고, 없으면 고정 부스트
         gap = abs(probs["홈 승"] - probs["원정 승"])
+        if gap < 5:
+            fallback_boost = 2.0
+        elif gap < 10:
+            fallback_boost = 1.5
+        elif gap < 20:
+            fallback_boost = 1.2
+        else:
+            fallback_boost = 1.0
+        fallback_draw = probs["무승부"] * fallback_boost
+
         if self.draw_calibrator is not None:
             calibrated_draw = float(self.draw_calibrator.predict([gap])[0]) * 100
-            probs["무승부"] = max(probs["무승부"], calibrated_draw)
+            draw_shrink_w = self.n_draw_samples / (self.n_draw_samples + SHRINKAGE_PSEUDO_COUNT)
+            probs["무승부"] = max(
+                probs["무승부"],
+                draw_shrink_w * calibrated_draw + (1 - draw_shrink_w) * fallback_draw,
+            )
         else:
-            if gap < 5:
-                boost = 2.0
-            elif gap < 10:
-                boost = 1.5
-            elif gap < 20:
-                boost = 1.2
-            else:
-                boost = 1.0
-            probs["무승부"] *= boost
+            probs["무승부"] = fallback_draw
 
         total = sum(probs.values())
         probs = {k: round(v / total * 100, 1) for k, v in probs.items()}
@@ -255,7 +339,14 @@ class PredictionBlender:
             pickle.dump({
                 "clf": self.clf,
                 "clf_no_market": self.clf_no_market,
+                "clf_no_tf_market": self.clf_no_tf_market,
+                "clf_no_tf_no_market": self.clf_no_tf_no_market,
                 "draw_calibrator": self.draw_calibrator,
+                "n_market_samples": self.n_market_samples,
+                "n_no_market_samples": self.n_no_market_samples,
+                "n_no_tf_market_samples": self.n_no_tf_market_samples,
+                "n_no_tf_no_market_samples": self.n_no_tf_no_market_samples,
+                "n_draw_samples": self.n_draw_samples,
             }, f)
 
     def load(self) -> bool:
@@ -265,6 +356,16 @@ class PredictionBlender:
             data = pickle.load(f)
         self.clf = data.get("clf")
         self.clf_no_market = data.get("clf_no_market")
+        self.clf_no_tf_market = data.get("clf_no_tf_market")
+        self.clf_no_tf_no_market = data.get("clf_no_tf_no_market")
         self.draw_calibrator = data.get("draw_calibrator")
-        self.is_trained = self.clf is not None or self.clf_no_market is not None
+        self.n_market_samples = data.get("n_market_samples", 0)
+        self.n_no_market_samples = data.get("n_no_market_samples", 0)
+        self.n_no_tf_market_samples = data.get("n_no_tf_market_samples", 0)
+        self.n_no_tf_no_market_samples = data.get("n_no_tf_no_market_samples", 0)
+        self.n_draw_samples = data.get("n_draw_samples", 0)
+        self.is_trained = any([
+            self.clf is not None, self.clf_no_market is not None,
+            self.clf_no_tf_market is not None, self.clf_no_tf_no_market is not None,
+        ])
         return True

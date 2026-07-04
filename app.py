@@ -22,7 +22,7 @@ from scrapers.polymarket import PolymarketScraper
 from analysis.feature_engineering import FeatureEngineer
 from analysis.sentiment import SentimentAnalyzer
 from analysis.jinx_encoder import JinxEncoder
-from analysis.blender import PredictionBlender
+from analysis.blender import PredictionBlender, TRANSFORMER_DISABLED_LEAGUES
 from models.predictor import EnsemblePredictor
 from models.transformer_predictor import TransformerPredictor
 
@@ -111,7 +111,7 @@ def train_mode(league_name: str):
             print(f"     {team:20} {p*100:.1f}%")
 
     print("\n피처 엔지니어링 중...")
-    fe = FeatureEngineer(n_form=5)
+    fe = FeatureEngineer(n_form=5, is_neutral=league_name in NEUTRAL_VENUES)
     train_df = fe.build_training_dataset(matches, poly_odds=poly_odds if poly_odds else None)
     print(f"  → 학습 샘플: {len(train_df)}건")
 
@@ -123,6 +123,10 @@ def train_mode(league_name: str):
     imp = predictor.feature_importance().head(10)
     print("\n[주요 피처 TOP 10]")
     print(imp.to_string(index=False))
+
+    if league_name in TRANSFORMER_DISABLED_LEAGUES:
+        print(f"\n[{league_name}] 데이터가 적어 Transformer 미사용 — 앙상블+시장확률만 사용")
+        return
 
     print("\n징크스 피처 행렬 생성 중...")
     is_neutral = league_name in NEUTRAL_VENUES
@@ -162,19 +166,21 @@ def recommend_mode(league_name: str, days_ahead: int = 7, use_news: bool = True)
     print(f"  {league_name} 예측 추천 ({datetime.now().strftime('%Y-%m-%d %H:%M')})")
     print(f"{'='*60}")
 
+    use_transformer = league_name not in TRANSFORMER_DISABLED_LEAGUES
     ensemble = EnsemblePredictor()
-    tf_predictor = TransformerPredictor(seq_len=10)
+    tf_predictor = TransformerPredictor(seq_len=10) if use_transformer else None
     blender = PredictionBlender()
     blender.load()
     try:
         ensemble.load()
-        tf_predictor.load()
+        if tf_predictor is not None:
+            tf_predictor.load()
     except FileNotFoundError:
         print("모델 없음 → 먼저 --mode train 실행하세요.")
         return
 
-    fe = FeatureEngineer(n_form=5)
     is_neutral = league_name in NEUTRAL_VENUES
+    fe = FeatureEngineer(n_form=5, is_neutral=is_neutral)
     jinx_enc = JinxEncoder(min_grade="C", use_model_only=True, neutral_venue=is_neutral)
     news_scraper = NewsScraper()
     sentiment = SentimentAnalyzer(use_model=False)
@@ -223,9 +229,12 @@ def recommend_mode(league_name: str, days_ahead: int = 7, use_news: bool = True)
         ens_pred = ensemble.predict(features)
 
         # Transformer + 징크스 예측 → 블렌더(스태킹)로 결합
+        # (Transformer 미사용 리그는 tf_probs=None으로 앙상블+시장확률만 결합)
         try:
-            tf_pred = tf_predictor.predict(features, jinx_feats, jinx_corr)
-            prediction = blender.blend(ens_pred["probabilities"], tf_pred["probabilities"], pm_probs if pm_probs else None)
+            tf_probs = None
+            if tf_predictor is not None:
+                tf_probs = tf_predictor.predict(features, jinx_feats, jinx_corr)["probabilities"]
+            prediction = blender.blend(ens_pred["probabilities"], tf_probs, pm_probs if pm_probs else None)
         except Exception:
             prediction = ens_pred
 
@@ -335,7 +344,7 @@ def incremental_train_mode(league_name: str, matches: pd.DataFrame):
         except Exception as e:
             print(f"  [Polymarket] 수집 실패: {e}")
 
-    fe = FeatureEngineer(n_form=5)
+    fe = FeatureEngineer(n_form=5, is_neutral=is_neutral)
     train_df = fe.build_training_dataset(matches, poly_odds=poly_odds if poly_odds else None)
 
     if len(train_df) < 10:
@@ -347,6 +356,10 @@ def incremental_train_mode(league_name: str, matches: pd.DataFrame):
     predictor = EnsemblePredictor()
     result = predictor.train(train_df)
     print(f"  앙상블 정확도: {result['accuracy']*100:.1f}%")
+
+    if league_name in TRANSFORMER_DISABLED_LEAGUES:
+        print(f"  [{league_name}] 데이터가 적어 Transformer 미사용 — 건너뜀")
+        return True
 
     # ── Transformer 파인튜닝 ───────────────────────────────────────
     print(f"  Transformer 파인튜닝 (20 에폭, LR=5e-5)...")

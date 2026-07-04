@@ -19,8 +19,16 @@ MODEL_DIR = os.path.join(os.path.dirname(__file__), "..", "models", "saved")
 
 
 class EnsemblePredictor:
-    def __init__(self):
+    def __init__(self, n_estimators: int = 300, max_depth: int = 5, learning_rate: float = 0.05):
+        """
+        n_estimators/max_depth: 데이터가 아주 적은 리그(월드컵 등, 수십 건)에서는
+        기본값(300그루, depth 5)이 과적합되기 쉽다 — 백테스트로 확인하며 조절할 수
+        있도록 생성자 파라미터로 뺐다. 기본값은 기존 동작과 동일.
+        """
         os.makedirs(MODEL_DIR, exist_ok=True)
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.learning_rate = learning_rate
         self.xgb_model = None
         self.lgb_model = None
         self.feature_cols = None
@@ -49,18 +57,18 @@ class EnsemblePredictor:
 
         # XGBoost
         self.xgb_model = xgb.XGBClassifier(
-            n_estimators=300, max_depth=5, learning_rate=0.05,
+            n_estimators=self.n_estimators, max_depth=self.max_depth, learning_rate=self.learning_rate,
             subsample=0.8, colsample_bytree=0.8,
             eval_metric="mlogloss",
-            random_state=42, n_jobs=-1,
+            random_state=42, n_jobs=1,
         )
         self.xgb_model.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=False)
 
         # LightGBM
         self.lgb_model = lgb.LGBMClassifier(
-            n_estimators=300, max_depth=5, learning_rate=0.05,
+            n_estimators=self.n_estimators, max_depth=self.max_depth, learning_rate=self.learning_rate,
             subsample=0.8, colsample_bytree=0.8,
-            random_state=42, n_jobs=-1, verbose=-1,
+            random_state=42, n_jobs=1, verbose=-1,
         )
         self.lgb_model.fit(X_train, y_train, eval_set=[(X_val, y_val)])
 
