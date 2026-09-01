@@ -94,8 +94,8 @@ def predict_betman_games(user_id: str, user_pw: str, gmts: str = "260074",
     use_transformer = league not in TRANSFORMER_DISABLED_LEAGUES
     fe = FeatureEngineer(n_form=5, is_neutral=is_neutral)
     jinx_enc = JinxEncoder(min_grade="C", use_model_only=True, neutral_venue=is_neutral)
-    ensemble = EnsemblePredictor()
-    tf_predictor = TransformerPredictor(seq_len=10) if use_transformer else None
+    ensemble = EnsemblePredictor(league=league)
+    tf_predictor = TransformerPredictor(seq_len=10, league=league) if use_transformer else None
     blender = PredictionBlender()
     blender.load()
     try:

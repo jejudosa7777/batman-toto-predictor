@@ -16,7 +16,7 @@ from scrapers.football_data import FootballDataClient, LEAGUE_IDS
 from scrapers.polymarket import PolymarketScraper
 from analysis.feature_engineering import FeatureEngineer
 from analysis.jinx_encoder import JinxEncoder
-from analysis.blender import PredictionBlender, TRANSFORMER_DISABLED_LEAGUES
+from analysis.blender import PredictionBlender, TRANSFORMER_DISABLED_LEAGUES, odds_to_market_probs
 from models.predictor import EnsemblePredictor
 from models.transformer_predictor import TransformerPredictor
 
@@ -87,7 +87,14 @@ def check_accuracy(finished, matches_df, fe, jinx_enc, ensemble, tf, poly_odds, 
         actual = RESULT_KO[actual_key]
 
         try:
-            feats = fe.build_match_features(matches_df, home, away, today, poly_odds=poly_odds)
+            row_odds = None
+            if {"odds_home", "odds_draw", "odds_away"}.issubset(matches_df.columns):
+                hit_row = matches_df[(matches_df["home_team"] == home) & (matches_df["away_team"] == away)]
+                if not hit_row.empty:
+                    r0 = hit_row.iloc[-1]
+                    row_odds = {k: r0.get(k) for k in ("odds_home", "odds_draw", "odds_away")}
+            feats = fe.build_match_features(matches_df, home, away, today,
+                                            poly_odds=poly_odds, odds=row_odds)
             ep = ensemble.predict(feats)
             tf_probs = None
             if tf is not None:
@@ -95,9 +102,14 @@ def check_accuracy(finished, matches_df, fe, jinx_enc, ensemble, tf, poly_odds, 
                 jc = jinx_enc.compute_logit_correction(matches_df, home, away, today)
                 tf_probs = tf.predict(feats, jf, jc)["probabilities"]
 
-            hc = poly_odds.get(home, 0)
-            ac = poly_odds.get(away, 0)
-            mkt_probs = pm.championship_to_match_prob(hc, ac) if (hc + ac) > 0 else None
+            # 시장 신호는 배당을 우선 사용한다.
+            mkt_probs = odds_to_market_probs(
+                row_odds["odds_home"], row_odds["odds_draw"], row_odds["odds_away"]
+            ) if row_odds else None
+            if mkt_probs is None:
+                hc = poly_odds.get(home, 0)
+                ac = poly_odds.get(away, 0)
+                mkt_probs = pm.championship_to_match_prob(hc, ac) if (hc + ac) > 0 else None
 
             blend_result = blender.blend(ep["probabilities"], tf_probs, mkt_probs)
             pred = blend_result["prediction"]
@@ -128,7 +140,7 @@ def incremental_train(league, matches_df, poly_odds):
     if len(train_df) < 10:
         return None, None
 
-    ensemble = EnsemblePredictor()
+    ensemble = EnsemblePredictor(league=league)
     ens_result = ensemble.train(train_df)
 
     if league in TRANSFORMER_DISABLED_LEAGUES:
@@ -140,7 +152,7 @@ def incremental_train(league, matches_df, poly_odds):
         jinx_rows.append(jf)
     jinx_matrix = np.stack(jinx_rows)
 
-    tf = TransformerPredictor(seq_len=10)
+    tf = TransformerPredictor(seq_len=10, league=league)
     try:
         tf.load()
         tf_result = tf.finetune(train_df, jinx_matrix, epochs=20, lr=5e-5)
@@ -176,6 +188,10 @@ def main(league="월드컵"):
     else:
         matches_df = pd.read_csv(cache_path)
 
+    # 학습·예측 모두 배당을 쓰도록 붙인다(안 붙이면 배당 없는 모델로 덮어쓰게 된다).
+    from app import with_odds
+    matches_df = with_odds(matches_df, league)
+
     # 3. Polymarket
     poly_odds = {}
     if league in {"월드컵", "챔피언스리그"}:
@@ -190,8 +206,8 @@ def main(league="월드컵"):
     use_transformer = league not in TRANSFORMER_DISABLED_LEAGUES
     fe = FeatureEngineer(n_form=5, is_neutral=is_neutral)
     jinx_enc = JinxEncoder(min_grade="C", use_model_only=True, neutral_venue=is_neutral)
-    ensemble = EnsemblePredictor()
-    tf = TransformerPredictor(seq_len=10) if use_transformer else None
+    ensemble = EnsemblePredictor(league=league)
+    tf = TransformerPredictor(seq_len=10, league=league) if use_transformer else None
     blender = PredictionBlender()
     blender.load()
     correct, total, details = 0, 0, []

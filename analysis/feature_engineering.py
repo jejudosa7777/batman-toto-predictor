@@ -234,6 +234,49 @@ class FeatureEngineer:
             "h2h_count": n,
         }
 
+    # 배당이 없을 때 채울 중립값. EPL 장기 평균(홈 43% / 무 26% / 원정 31%)에 가깝게 둔다.
+    NEUTRAL_ODDS_PROB = {"home": 0.43, "draw": 0.26, "away": 0.31}
+
+    @staticmethod
+    def odds_to_features(odds_home: float, odds_draw: float, odds_away: float) -> dict:
+        """
+        배당 → 모델 피처.
+
+        배당을 그대로 넣지 않고 내재확률로 바꾼 뒤 합이 1이 되게 정규화한다.
+        북메이커마다 마진(오버라운드)이 다르기 때문이다. 예를 들어 학습에 쓴
+        해외 평균 배당은 마진이 3~5%인데 베트맨은 12% 안팎이라, 원시 배당을 그대로
+        쓰면 학습 때와 예측 때 값의 척도가 어긋난다. 정규화하면 그 차이가 상쇄된다.
+
+        오버라운드 자체는 피처로 쓰지 않는다. 실측해 보니 학습용 해외 평균 배당은
+        1.049~1.073, 베트맨은 1.124~1.149로 **범위가 전혀 겹치지 않았다**.
+        피처로 넣었더니 중요도 1위를 차지하면서, 예측 때는 학습에서 본 적 없는
+        값이 들어가는 분포 불일치를 만들었다. 예측력도 없는 값이라 뺀다.
+        """
+        f = {}
+        try:
+            o = [float(odds_home), float(odds_draw), float(odds_away)]
+        except (TypeError, ValueError):
+            o = []
+
+        if len(o) == 3 and all(pd.notna(v) and v > 1.0 for v in o):
+            raw = [1.0 / v for v in o]
+            probs = [v / sum(raw) for v in raw]
+            f["odds_prob_home"] = round(probs[0], 4)
+            f["odds_prob_draw"] = round(probs[1], 4)
+            f["odds_prob_away"] = round(probs[2], 4)
+            # 홈/원정 우열을 한 축으로 압축(무승부에 영향받지 않는 상대 강도)
+            f["odds_logratio"] = round(float(np.log(probs[0] / probs[2])), 4) if probs[2] > 0 else 0.0
+            f["odds_available"] = 1
+        else:
+            n = FeatureEngineer.NEUTRAL_ODDS_PROB
+            f["odds_prob_home"] = n["home"]
+            f["odds_prob_draw"] = n["draw"]
+            f["odds_prob_away"] = n["away"]
+            f["odds_logratio"] = 0.0
+            # 배당이 없어서 중립값을 넣었다는 표시. 모델이 이 행을 구분할 수 있게 한다.
+            f["odds_available"] = 0
+        return f
+
     def build_match_features(
         self,
         matches: pd.DataFrame,
@@ -242,6 +285,7 @@ class FeatureEngineer:
         match_date: str,
         elo_history: pd.DataFrame | None = None,
         poly_odds: dict | None = None,
+        odds: dict | None = None,
     ) -> dict:
         """단일 경기에 대한 전체 피처 딕셔너리 생성"""
         features = {}
@@ -286,6 +330,13 @@ class FeatureEngineer:
             features["poly_home_win_implied"] = 0.36
             features["poly_away_win_implied"] = 0.36
 
+        # 시장 배당 피처 (가장 강한 단일 신호)
+        features.update(self.odds_to_features(
+            (odds or {}).get("odds_home"),
+            (odds or {}).get("odds_draw"),
+            (odds or {}).get("odds_away"),
+        ))
+
         features["gd_diff"] = features.get("home_form_gd", 0) - features.get("away_form_gd", 0)
         features["pts_diff"] = features.get("home_form_pts", 0) - features.get("away_form_pts", 0)
         features["attack_diff"] = features.get("home_attack_str", 1) - features.get("away_attack_str", 1)
@@ -302,13 +353,23 @@ class FeatureEngineer:
         records = []
         matches_sorted = matches.sort_values("date").reset_index(drop=True)
 
+        # 경기 표에 배당 컬럼이 붙어 있으면 각 행의 배당을 피처로 넘긴다.
+        has_odds = {"odds_home", "odds_draw", "odds_away"}.issubset(matches_sorted.columns)
+
         for idx, row in matches_sorted.iterrows():
             if idx < 20:
                 continue
             try:
+                row_odds = None
+                if has_odds:
+                    row_odds = {
+                        "odds_home": row.get("odds_home"),
+                        "odds_draw": row.get("odds_draw"),
+                        "odds_away": row.get("odds_away"),
+                    }
                 feat = self.build_match_features(
                     matches_sorted, row["home_team"], row["away_team"], row["date"],
-                    elo_history=elo_history, poly_odds=poly_odds,
+                    elo_history=elo_history, poly_odds=poly_odds, odds=row_odds,
                 )
                 feat["match_id"] = row.get("match_id", idx)
                 feat["date"] = row["date"]

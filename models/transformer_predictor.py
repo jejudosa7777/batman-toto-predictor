@@ -19,10 +19,20 @@ from torch.utils.data import Dataset, DataLoader
 from sklearn.metrics import accuracy_score, classification_report
 from sklearn.preprocessing import StandardScaler
 
+from models.predictor import model_filename
+
 DEVICE = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
 RESULT_MAP = {"HOME": 0, "DRAW": 1, "AWAY": 2}
 RESULT_LABEL = {0: "홈 승", 1: "무승부", 2: "원정 승"}
 MODEL_DIR = os.path.join(os.path.dirname(__file__), "saved")
+
+# ── macOS OpenMP 충돌 회피 ───────────────────────────────────────
+# XGBoost/LightGBM이 먼저 OpenMP 런타임(libomp)을 초기화한 뒤 같은 프로세스에서
+# torch가 멀티스레드 연산(torch.tensor()의 텐서 복사 등)을 하면 스레드풀이
+# _pthread_cond_wait 상태로 영구 정지한다. 앙상블 학습 직후 Transformer를 학습하는
+# 경로에서 실제로 무한 대기가 재현됐다(월드컵은 Transformer를 껐던 탓에 드러나지 않았음).
+# intra-op 스레드를 1로 두면 데드락이 사라지고, 데이터 규모가 작아 속도 손해도 없다.
+torch.set_num_threads(1)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -137,8 +147,9 @@ class FootballTransformer(nn.Module):
 # ─────────────────────────────────────────────────────────────
 
 class TransformerPredictor:
-    def __init__(self, seq_len: int = 10):
+    def __init__(self, seq_len: int = 10, league: str = None):
         self.seq_len = seq_len
+        self.league = league
         self.model: FootballTransformer | None = None
         self.scaler_stat = StandardScaler()
         self.scaler_jinx = StandardScaler()
@@ -146,6 +157,10 @@ class TransformerPredictor:
         self.jinx_dim: int = 0
         self.is_trained: bool = False
         os.makedirs(MODEL_DIR, exist_ok=True)
+
+    @property
+    def model_path(self) -> str:
+        return os.path.join(MODEL_DIR, model_filename(self.league, prefix="transformer"))
 
     # ── 데이터 준비 ──────────────────────────────────────────
 
@@ -424,7 +439,7 @@ class TransformerPredictor:
     # ── 저장 / 로드 ───────────────────────────────────────────
 
     def save(self):
-        path = os.path.join(MODEL_DIR, "transformer.pkl")
+        path = self.model_path
         torch.save({
             "model_state": self.model.state_dict(),
             "scaler_stat": self.scaler_stat,
@@ -432,13 +447,21 @@ class TransformerPredictor:
             "stat_dim": self.stat_dim,
             "jinx_dim": self.jinx_dim,
             "seq_len": self.seq_len,
+            "league": self.league,
         }, path)
         print(f"[저장] {path}")
 
     def load(self):
-        path = os.path.join(MODEL_DIR, "transformer.pkl")
+        path = self.model_path
+        # 리그별 파일이 없으면 예전 단일 파일로 폴백한다.
         if not os.path.exists(path):
-            raise FileNotFoundError("Transformer 모델 없음. train 먼저 실행하세요.")
+            legacy = os.path.join(MODEL_DIR, "transformer.pkl")
+            if self.league and os.path.exists(legacy):
+                path = legacy
+            else:
+                raise FileNotFoundError(
+                    f"Transformer 모델 없음({os.path.basename(path)}). train 먼저 실행하세요."
+                )
         ckpt = torch.load(path, map_location="cpu", weights_only=False)
         self.stat_dim = ckpt["stat_dim"]
         self.jinx_dim = ckpt["jinx_dim"]

@@ -27,6 +27,33 @@ RESULT_LABEL = {0: "홈 승", 1: "무승부", 2: "원정 승"}
 PROB_KEYS = ["홈 승", "무승부", "원정 승"]
 MKT_KEY_MAP = {"홈 승": "poly_home_win", "무승부": "poly_draw", "원정 승": "poly_away_win"}
 
+
+def odds_to_market_probs(odds_home, odds_draw, odds_away) -> dict | None:
+    """
+    승/무/패 배당 → 블렌더가 받는 시장 확률 형식.
+
+    배당은 시장이 실제 돈을 걸고 매긴 추정치라, 모델 피처로 한 번 넣는 것보다
+    블렌더에 '시장 신호'로 따로 넣는 편이 낫다. 그래야 블렌더가 모델 예측과
+    시장 예측의 결합 비중을 결과 이력에서 직접 학습한다.
+
+    북메이커 마진(오버라운드)은 제거해 합이 1이 되게 맞춘다 — 그래야 마진이
+    다른 소스(해외 평균 vs 베트맨)의 배당을 같은 척도로 쓸 수 있다.
+    키 이름에 poly_가 붙은 건 Polymarket 시절 형식을 그대로 쓰기 때문이다.
+    """
+    try:
+        o = [float(odds_home), float(odds_draw), float(odds_away)]
+    except (TypeError, ValueError):
+        return None
+    if not all(v and v > 1.0 for v in o):
+        return None
+    raw = [1.0 / v for v in o]
+    total = sum(raw)
+    return {
+        "poly_home_win": round(raw[0] / total, 4),
+        "poly_draw": round(raw[1] / total, 4),
+        "poly_away_win": round(raw[2] / total, 4),
+    }
+
 LOG_COLUMNS = [
     "date", "league", "home_team", "away_team",
     "ens_home", "ens_draw", "ens_away",

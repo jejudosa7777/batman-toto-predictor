@@ -32,6 +32,33 @@ OUTPUT_DIR = os.getenv("OUTPUT_DIR", "./output")
 # 중립 경기장 리그 (홈 어드밴티지 보정 제거)
 NEUTRAL_VENUES = {"월드컵", "챔피언스리그"}
 
+# 과거 배당을 붙일 수 있는 리그 (football-data.co.uk가 제공하는 국내 리그)
+ODDS_SUPPORTED_LEAGUES = {"EPL"}
+
+
+def with_odds(matches: pd.DataFrame, league_name: str) -> pd.DataFrame:
+    """
+    학습용 경기 표에 과거 배당을 붙인다.
+    배당은 시장의 집단 추정치라 폼·Elo보다 강한 신호다. 붙이지 못하면
+    조용히 원본을 돌려주고, 피처 쪽에서 중립값으로 처리된다.
+    """
+    if league_name not in ODDS_SUPPORTED_LEAGUES or matches.empty:
+        return matches
+    try:
+        from scrapers.historical_odds import load_odds, attach_odds, season_code
+
+        years = sorted({int(str(d)[:4]) for d in matches["date"] if str(d)[:4].isdigit()})
+        # 8월 개막이라 한 시즌은 두 해에 걸친다. 해당 연도들의 시즌을 모두 받는다.
+        seasons = sorted({season_code(y) for y in years} | {season_code(y - 1) for y in years})
+        odds = load_odds(seasons, league=league_name)
+        merged = attach_odds(matches, odds)
+        n_ok = merged["odds_home"].notna().sum()
+        print(f"  [배당] {n_ok}/{len(merged)}경기 매칭 ({n_ok / max(len(merged), 1) * 100:.1f}%)")
+        return merged
+    except Exception as e:
+        print(f"  [배당] 수집 실패 — 배당 없이 학습합니다 ({type(e).__name__})")
+        return matches
+
 
 STATE_DIR = "./state"
 
@@ -95,7 +122,7 @@ def train_mode(league_name: str):
         print(f"지원하지 않는 리그: {league_name}")
         return
 
-    matches = get_or_load_matches(client, league_name, comp_id)
+    matches = with_odds(get_or_load_matches(client, league_name, comp_id), league_name)
     if matches.empty:
         print("경기 데이터 없음. API 키를 확인하세요.")
         return
@@ -116,7 +143,7 @@ def train_mode(league_name: str):
     print(f"  → 학습 샘플: {len(train_df)}건")
 
     print("XGBoost/LightGBM 앙상블 학습 중...")
-    predictor = EnsemblePredictor()
+    predictor = EnsemblePredictor(league=league_name)
     result = predictor.train(train_df)
     print(f"\n[앙상블] 검증 정확도: {result['accuracy']:.3f} ({result['accuracy']*100:.1f}%)")
     print(result["report"])
@@ -139,7 +166,7 @@ def train_mode(league_name: str):
     jinx_matrix = np.stack(jinx_rows)
 
     print("\nTransformer (MPS) 학습 중...")
-    tf_predictor = TransformerPredictor(seq_len=10)
+    tf_predictor = TransformerPredictor(seq_len=10, league=league_name)
     tf_result = tf_predictor.train(train_df, jinx_matrix, epochs=80)
     print(f"\n[Transformer] 검증 정확도: {tf_result['accuracy']:.3f} ({tf_result['accuracy']*100:.1f}%)")
     print(f"디바이스: {tf_result['device']}")
@@ -154,7 +181,7 @@ def recommend_mode(league_name: str, days_ahead: int = 7, use_news: bool = True)
         return
 
     # 과거 데이터 로드
-    matches = get_or_load_matches(client, league_name, comp_id)
+    matches = with_odds(get_or_load_matches(client, league_name, comp_id), league_name)
 
     # 예정 경기 가져오기
     upcoming = client.get_upcoming_matches(comp_id, days=days_ahead)
@@ -167,8 +194,8 @@ def recommend_mode(league_name: str, days_ahead: int = 7, use_news: bool = True)
     print(f"{'='*60}")
 
     use_transformer = league_name not in TRANSFORMER_DISABLED_LEAGUES
-    ensemble = EnsemblePredictor()
-    tf_predictor = TransformerPredictor(seq_len=10) if use_transformer else None
+    ensemble = EnsemblePredictor(league=league_name)
+    tf_predictor = TransformerPredictor(seq_len=10, league=league_name) if use_transformer else None
     blender = PredictionBlender()
     blender.load()
     try:
@@ -353,7 +380,7 @@ def incremental_train_mode(league_name: str, matches: pd.DataFrame):
 
     # ── 앙상블 재학습 ──────────────────────────────────────────────
     print(f"  앙상블 재학습 ({len(train_df)}건)...")
-    predictor = EnsemblePredictor()
+    predictor = EnsemblePredictor(league=league_name)
     result = predictor.train(train_df)
     print(f"  앙상블 정확도: {result['accuracy']*100:.1f}%")
 
@@ -370,7 +397,7 @@ def incremental_train_mode(league_name: str, matches: pd.DataFrame):
         jinx_rows.append(jf)
     jinx_matrix = np.stack(jinx_rows)
 
-    tf_predictor = TransformerPredictor(seq_len=10)
+    tf_predictor = TransformerPredictor(seq_len=10, league=league_name)
     try:
         tf_predictor.load()
         tf_result = tf_predictor.finetune(train_df, jinx_matrix, epochs=20, lr=5e-5)
@@ -407,7 +434,7 @@ def auto_mode(league_name: str):
         return
 
     # 1. API에서 최신 데이터 수집 (캐시 갱신)
-    matches = get_or_load_matches(client, league_name, comp_id, force_refresh=True)
+    matches = with_odds(get_or_load_matches(client, league_name, comp_id, force_refresh=True), league_name)
     if matches.empty:
         print("경기 데이터 없음. 종료.")
         return
