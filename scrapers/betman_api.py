@@ -14,6 +14,8 @@
 import requests
 import pandas as pd
 from datetime import datetime
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 KST = "Asia/Seoul"
 BASE = "https://www.betman.co.kr"
@@ -41,6 +43,12 @@ LEAGUE_ALIASES = {
 
 def _session() -> requests.Session:
     s = requests.Session()
+    # 베트맨은 TLS 핸드셰이크 단계에서 연결을 끊는 일이 잦다(Connection reset by peer).
+    # 몇 분 지나면 풀리는 일시 장애라 0/2/4/8초 간격으로 재시도한다.
+    # 이걸 안 하면 08시 크론처럼 한 번 끊긴 순간에 걸린 잡이 그대로 실패 알림을 낸다.
+    retry = Retry(total=4, connect=4, read=2, backoff_factor=2,
+                  status_forcelist=(502, 503, 504), allowed_methods=frozenset({"POST", "GET"}))
+    s.mount("https://", HTTPAdapter(max_retries=retry))
     s.headers.update({
         "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"),
